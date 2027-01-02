@@ -55,43 +55,54 @@ struct Traversal final {
   constexpr Traversal(int i_, Float mint_) noexcept : i(i_), mint(mint_) {}
 };
 
+template <typename Float>
+struct RaySlabCache final {
+  const Ray<Float>& ray;
+
+  explicit RaySlabCache(const Ray<Float>& r) noexcept : ray(r) {}
+
+  inline bool intersect(const BBox<Float>& box, Float* tnear, Float* tfar) const noexcept {
+    return box.intersect(ray, tnear, tfar);
+  }
+};
+
+#if defined(__SSE__)
+template <>
+struct RaySlabCache<float> final {
+  __m128 ro;
+  __m128 inv_d;
+
+  explicit RaySlabCache(const Ray<float>& r) noexcept
+      : ro(BBoxImpl::loadVec3(r.o)), inv_d(BBoxImpl::loadVec3(r.inv_d)) {}
+
+  inline bool intersect(const BBox<float>& box, float* tnear, float* tfar) const noexcept {
+    return BBoxImpl::intersectSSE(box, ro, inv_d, tnear, tfar);
+  }
+};
+#endif
+
 }  // namespace TraverserImpl
 
 template <typename Float, typename Primitive, typename Intersector, TraverserFlags Flags>
 Intersection<Float, Primitive> Traverser<Float, Primitive, Intersector, Flags>::traverse(const Ray<Float>& ray) const {
   using Traversal = TraverserImpl::Traversal<Float>;
 
-  // Intersection result
   Intersection<Float, Primitive> intersection;
-
-  // Bounding box min-t/max-t for left/right children at some point in the tree
-  Float bbhits[4];
-  int32_t closer, other;
 
   // Working set
   // WARNING : The working set size is relatively small here, should be made dynamic or template-configurable
   Traversal todo[64];
-  int32_t stackptr = 0;
-
-  // "Push" on the root node to the working set
-  todo[stackptr].i = 0;
-  todo[stackptr].mint = -9999999.f;
+  int32_t stackptr = -1;
 
   const auto nodes = bvh.getNodes();
+  const auto build_prims = bvh.getPrimitives();
+  const TraverserImpl::RaySlabCache<Float> ray_cache(ray);
 
-  auto build_prims = bvh.getPrimitives();
+  uint32_t ni = 0;
 
-  while (stackptr >= 0) {
-    // Pop off the next node to work on.
-    int ni = todo[stackptr].i;
-    Float near = todo[stackptr].mint;
-    stackptr--;
-    const auto& node(nodes[ni]);
+  for (;;) {
+    const auto& node = nodes[ni];
 
-    // If this node is further than the closest found intersection, continue
-    if (near > intersection.t) continue;
-
-    // Is leaf -> Intersect
     if (node.isLeaf()) {
       for (uint32_t o = 0; o < node.primitive_count; ++o) {
         const auto& obj = build_prims[node.start + o];
@@ -102,49 +113,57 @@ Intersection<Float, Primitive> Traverser<Float, Primitive, Intersector, Flags>::
           if (Flags & TraverserFlags::OnlyTestOcclusion) {
             return current;
           }
-          intersection = closest(intersection, current);
+          if (!(intersection.t < current.t)) {
+            intersection = current;
+          }
         }
       }
+    } else {
+      const uint32_t left = ni + 1;
+      const uint32_t right = ni + node.right_offset;
 
-    } else {  // Not a leaf
+      Float tnear0, tfar0, tnear1, tfar1;
+      const bool hitc0 = ray_cache.intersect(nodes[left].bbox, &tnear0, &tfar0);
+      const bool hitc1 = ray_cache.intersect(nodes[right].bbox, &tnear1, &tfar1);
 
-      bool hitc0 = nodes[ni + 1].bbox.intersect(ray, bbhits, bbhits + 1);
-      bool hitc1 = nodes[ni + node.right_offset].bbox.intersect(ray, bbhits + 2, bbhits + 3);
-
-      // Did we hit both nodes?
       if (hitc0 && hitc1) {
-        // We assume that the left child is a closer hit...
-        closer = ni + 1;
-        other = ni + node.right_offset;
-
-        // ... If the right child was actually closer, swap the relavent values.
-        if (bbhits[2] < bbhits[0]) {
-          std::swap(bbhits[0], bbhits[2]);
-          std::swap(bbhits[1], bbhits[3]);
-          std::swap(closer, other);
+        if (tnear1 < tnear0) {
+          if (!(tnear0 > intersection.t)) {
+            todo[++stackptr] = Traversal(left, tnear0);
+          }
+          if (!(tnear1 > intersection.t)) {
+            ni = right;
+            continue;
+          }
+        } else {
+          if (!(tnear1 > intersection.t)) {
+            todo[++stackptr] = Traversal(right, tnear1);
+          }
+          if (!(tnear0 > intersection.t)) {
+            ni = left;
+            continue;
+          }
         }
-
-        // It's possible that the nearest object is still in the other side, but
-        // we'll check the further-awar node later...
-
-        // Push the farther first
-        todo[++stackptr] = Traversal(other, bbhits[2]);
-
-        // And now the closer (with overlap test)
-        todo[++stackptr] = Traversal(closer, bbhits[0]);
+      } else if (hitc0 && !(tnear0 > intersection.t)) {
+        ni = left;
+        continue;
+      } else if (hitc1 && !(tnear1 > intersection.t)) {
+        ni = right;
+        continue;
       }
+    }
 
-      else if (hitc0) {
-        todo[++stackptr] = Traversal(ni + 1, bbhits[0]);
+    for (;;) {
+      if (stackptr < 0) {
+        return intersection;
       }
-
-      else if (hitc1) {
-        todo[++stackptr] = Traversal(ni + node.right_offset, bbhits[2]);
+      const auto next = todo[stackptr--];
+      if (!(next.mint > intersection.t)) {
+        ni = next.i;
+        break;
       }
     }
   }
-
-  return intersection;
 }
 
 }  // namespace FastBVH
